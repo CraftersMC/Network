@@ -124,9 +124,9 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
     /** The current attempt's remote candidates, which know the peer's TURN relays. */
     volatile RemoteCandidates remoteCandidates;
 
-    /** Read off the loop by {@link #isActive}, so it cannot be plain. */
+    /** Read off the loop by {@link #isActive} and {@link #queuedBytes}, so neither can be plain. */
     protected volatile DataChannel reliableChannel;
-    protected DataChannel unreliableChannel;
+    protected volatile DataChannel unreliableChannel;
 
     private volatile Reader reliableReader;
     private volatile Reader unreliableReader;
@@ -814,8 +814,14 @@ public abstract class NetherNetChannel extends AbstractChannel implements Transp
         updateWritability();
     }
 
-    /** What the data channels hold that native has yet to send. */
-    private long queuedBytes() {
+    /**
+     * What the data channels hold that native has yet to hand to the SCTP association, which is what waits
+     * once the association's own send queue is full. {@code sctpStats().sendQueueBytes()} stops near its
+     * buffer size, while this goes on to {@link #MAX_QUEUED_BYTES}. Safe off the event loop.
+     *
+     * @return The bytes waiting, 0 while there are no data channels
+     */
+    public long queuedBytes() {
         return (long) buffered(reliableChannel) + buffered(unreliableChannel);
     }
 

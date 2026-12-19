@@ -32,6 +32,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -85,28 +87,58 @@ class NetherNetFlowControlTest {
                     changes.add(ctx.channel().isWritable());
                 }
             });
-            // Each flushed alone and under Netty's own high water mark, so only the data channels can turn it off.
-            // The client reads nothing yet: libdatachannel queues 1024 messages for it, half the segments these
-            // make, then stops reading, so native has to hold the rest
-            byte[] shared = new byte[32 << 10];
 
-            boolean writableAfterBurst = child.eventLoop().submit(() -> {
-                for (int i = 0; i < 512; i++) {
-                    child.writeAndFlush(Unpooled.wrappedBuffer(shared));
-                }
-                return child.isWritable();
-            }).get(10, TimeUnit.SECONDS);
-
-            assertFalse(writableAfterBurst, "native holds megabytes the client has not read");
+            assertFalse(burst(child, child::isWritable), "native holds megabytes the client has not read");
             connected.drain();
-            // It may come and go meanwhile, as the association takes what waits in bursts of its buffer
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
-            while (!child.isWritable() && System.nanoTime() < deadline) {
-                Thread.sleep(10);
-            }
+            awaitUntil(child::isWritable);
             assertTrue(child.isWritable(), "writable again once the remote read it all");
             assertNotNull(changes.poll(5, TimeUnit.SECONDS), "the pipeline heard of it");
             assertTrue(child.isOpen());
+        }
+    }
+
+    @Test
+    void queuedBytesCountWhatWaitsBehindTheAssociation() throws Exception {
+        try (var server = new NetherNetTestServer();
+             PeerConnection client = PeerConnection.createPeer(NetherNetTestServer.CONFIG)) {
+            Connected connected = connect(server, client);
+            NetherNetChildChannel child = connected.child();
+            assertEquals(0, child.queuedBytes(), "nothing written yet");
+
+            long queuedAfterBurst = burst(child, child::queuedBytes);
+
+            assertTrue(queuedAfterBurst > NetherNetChannel.WRITABILITY_HIGH,
+                    "native holds megabytes the client has not read, not " + queuedAfterBurst);
+            connected.drain();
+            // Read off the loop here, as a metrics sampler does
+            awaitUntil(() -> child.queuedBytes() == 0);
+            assertEquals(0, child.queuedBytes(), "handed over once the remote read it all");
+            assertTrue(child.isOpen());
+        }
+    }
+
+    /**
+     * Writes 16 MiB, each message flushed alone and under Netty's own high water mark, so only the data channels
+     * can turn writability off. The client reads nothing yet: libdatachannel queues 1024 messages for it, half
+     * the segments these make, then stops reading, so native has to hold the rest.
+     *
+     * @return What {@code after} reads on the loop right behind the burst
+     */
+    private static <T> T burst(NetherNetChildChannel child, Supplier<T> after) throws Exception {
+        byte[] shared = new byte[32 << 10];
+        return child.eventLoop().submit(() -> {
+            for (int i = 0; i < 512; i++) {
+                child.writeAndFlush(Unpooled.wrappedBuffer(shared));
+            }
+            return after.get();
+        }).get(10, TimeUnit.SECONDS);
+    }
+
+    /** Polls, since the state may come and go as the association takes what waits in bursts of its buffer. */
+    private static void awaitUntil(BooleanSupplier done) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        while (!done.getAsBoolean() && System.nanoTime() < deadline) {
+            Thread.sleep(10);
         }
     }
 
